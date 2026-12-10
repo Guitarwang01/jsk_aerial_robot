@@ -30,6 +30,9 @@ roslaunch robotic_fish vertical_auto.launch role:=all
 
 # 下潜 prepare 阶段直接给 motor 摆动转速；默认 false，保持两轴位置控制。
 roslaunch robotic_fish vertical_auto.launch auto_prepare_fast_start:=true
+
+# 将下潜反摆的 roll 阈值从默认 60° 调到 55°。
+roslaunch robotic_fish vertical_auto.launch auto_roll_threshold_deg:=55
 ```
 
 只运行一个电机指令发布程序；不要同时启动 `advance_teleop.launch`。
@@ -62,13 +65,13 @@ roslaunch robotic_fish vertical_auto.launch auto_prepare_fast_start:=true
 | 部分 | 函数 | 作用 |
 |---|---|---|
 | 反馈 | `_servoStateCallback()`、`_motorStateCallback()` | 更新两轴角度、motor 偏置换算和反馈时间 |
-| 姿态观测 | `_imuCallback()` | 四元数转鼻尖方向、roll 几何，差分及低通处理，更新峰值观测 |
+| 姿态观测 | `_imuCallback()` | 从 IMU 四元数计算 roll 角 |
 | 手柄 | `_joyCallback()` | 处理按键和摇杆，计算手动指令，记录触发轴方向和保持时间并发布 |
 | 外部速度 | `_twistCallback()` | 接受 `/cmd_vel` 的 motor 速度；自主机动期间不接受该输入 |
 | 定时调度 | `_controlLoop()` | 检查轴方向保持时间、反馈和输入超时，执行自动动作或回中，再发布指令 |
 | 自主任务 | `start_vertical_auto()`、`vertical_control()`、`start_vertical_up_auto()`、`vertical_up_control()`、`finish_vertical_auto()` | 启动、运行和结束下潜/上升状态机 |
-| 定速反摆 | `start_vertical_reverse()`、`control_vertical_reverse()`、`move_reverse_axis()` | 切换目标，分别跟踪两轴越过逻辑 0 后的到位反馈 |
-| 下潜姿态判断 | `_imuCallback()`、`update_vertical_peak()` | 检测鼻尖回到水平，以及两轴停稳后的实测 roll 峰 |
+| 定速反摆 | `start_vertical_reverse()`、`control_vertical_reverse()`、`move_reverse_axis()` | 切换目标，分别跟踪两轴的到位反馈 |
+| 下潜姿态判断 | `vertical_control()` | 游动期间检查当前侧对应的 roll 阈值 |
 | 执行器控制 | `pos_control()`、`manual_control()`、`stop_control()` | 根据位置或巡航目标计算速度指令 |
 | 指令发布 | `publish_cmd()` | 更新巡航 motor 速度，并包装、发布两轴指令 |
 
@@ -90,9 +93,9 @@ roslaunch robotic_fish vertical_auto.launch auto_prepare_fast_start:=true
 |---|---|
 | `auto_pattern` | `stop / cruise / fast_start / fast_turn / vertical_auto / vertical_up_auto`，当前动作类别 |
 | `auto_control_mode` | 定时器是否调用 `auto_control()`；包含旧快速动作和新自主任务 |
-| `motor_pos_control` | R1、自动准备定位、收停及停稳等峰时的 motor 位置控制标志 |
+| `motor_pos_control` | R1 和自动准备定位时的 motor 位置控制标志 |
 | `vertical_auto_mode` | 是否正在执行下潜或上升自主任务，共用手动屏蔽和停止逻辑 |
-| `vertical_state` | 下潜使用 `prepare / align / reverse / gait / park / wait_peak`；上升使用 `prepare / up`；结束后为 `manual` |
+| `vertical_state` | 下潜使用 `prepare / align / reverse / gait`，上升使用 `prepare / up`，结束后为 `manual` |
 | `vertical_trigger_mode` | 当前候选触发模式：空值、`vertical_auto` 或 `vertical_up_auto` |
 | `vertical_trigger_axis` | 下潜触发方向：+1 准备 1024，-1 准备 3072；上升触发时置 0 |
 
@@ -156,17 +159,13 @@ elif self.auto_pattern == 'stop' and not self.motor_pos_control:
 1. **准备（`prepare`）。** 默认两轴都位置控制到准备侧，至少保持 `auto_prepare_seconds`（默认 4 秒）。
    开启 `auto_prepare_fast_start` 时，servo 定位，motor 在准备时间内按准备侧的游动速度转动，
    随后在 `align` 阶段也定位到准备侧。两轴进入目标的 ±50 tick 后才开始首次反摆。
-2. **经逻辑 0 反摆（`reverse`）。** 两轴同时沿下表方向定速走半圈。每轴独立记录到位：
+2. **反摆（`reverse`）。** 两轴从各自当前位置沿下表方向定速转向目标侧。每轴独立记录到位：
    反馈进入目标的 ±50 tick，或沿规定方向越过目标，都算到位。servo 到位后切回目标位置保持。
    motor 到位后立即切换为本侧游动速度，即使此时 servo 还在反摆。
-3. **游动到鼻尖回平。** 本侧鼻尖曾低于水平，且 motor 已开始游动，鼻尖回到水平的
-   IMU 观测触发收停。motor 从连续游动切为本侧目标的位置控制。这个判断从反摆中 motor
-   到位时起就生效。如果反摆完成时鼻尖尚未回平，则在 `gait` 中继续游动。
-4. **定位后等峰。** 在 `park` 中，两轴均定位到本侧目标。发出定位指令后收到新的 motor 位置反馈，且两轴误差均进入 ±50 tick 后，
-   转入 `wait_peak` 观测有利方向的实际 roll 峰。任一轴离开容差范围即重新收停。
-   控制器在下一个周期检查两轴位置和峰值时间，观测距今不超过 0.08 秒时同时启动两轴反摆。
+3. **游动并判断 roll（`gait`）。** 每次反摆完成后，servo 保持本侧位置，motor 持续游动。
+   当前 roll 在本侧有利方向超过阈值时，控制器直接开始下一次反摆，即使 motor 已经转离本侧目标。
 
-| 反摆路径（两轴逻辑坐标） | servo 反摆指令 | motor 反摆内部指令 | motor 到位后游动内部指令（默认） |
+| servo 反摆路径（逻辑坐标） | servo 反摆指令 | motor 反摆内部指令 | motor 到位后游动内部指令（默认） |
 |---|---:|---:|---:|
 | 1024 → 0 → 3072，递减并绕过零点 | −250 | −2π rad/s | +4π rad/s |
 | 3072 → 0 → 1024，递增并绕过零点 | +250 | +2π rad/s | −4π rad/s |
@@ -182,8 +181,8 @@ motor 实际发布值为内部指令取负。
 两轴进入手动 `stop` 并回到各自的逻辑 2048。
 
 准备时间结束后，两轴还有 `auto_reverse_timeout`（默认 2.5 秒）可定位。
-反摆到位也受此超时限制。从反摆完成时开始，每侧游动、收停和等待 roll 峰共用 `auto_gait_timeout`
-（默认 20 秒）。这些阶段超时，或 IMU 无效、反馈过期，都会结束任务。
+反摆到位也受此超时限制。反摆完成后，若在 `auto_gait_timeout`（默认 20 秒）内
+仍未达到本侧的 roll 触发条件，任务结束。IMU 无效或反馈过期也会结束任务。
 执行器反馈过期期间输出零速度，反馈恢复后继续回中。
 
 motor 的位置目标使用原程序的校正坐标：
@@ -223,18 +222,15 @@ servo 编码器方向和实际弯曲方向仍需真机核对；这里约定正�
 ## 四元数判断
 
 输入 `/imu` 为 `spinal/Imu`，四元数顺序 `[x, y, z, w]`，按身体到世界的旋转解释，
-身体 +X 向前、+Y 向左、+Z 向上。使用完整四元数，不使用旧程序的 yaw 参考角来判断反摆。
-角度变化率由相邻四元数观测差分获得，不使用 `gyro`。
+身体 +X 向前、+Y 向左、+Z 向上。下潜的姿态判断只使用由四元数算出的当前 roll 角。
+`auto_roll_threshold_deg` 以度为单位，默认 60°，取值范围为 0° ≤ 阈值 < 180°。
 
-鼻尖角以世界向下为 0°、水平为 90°。控制器使用当前四元数直接算出的鼻尖角判断回平；
-本侧出现过小于 90° 的观测后，motor 游动期间观测到角度达到或超过 90°，即触发收停。
+| 当前游动侧 | 下一次反摆的触发条件 |
+|---|---|
+| 1024 侧 | roll > 阈值（默认 > +60°） |
+| 3072 侧 | roll < −阈值（默认 < −60°） |
 
-roll 采用按当前侧别取正的横滚正弦和变化率。从鼻尖回平开始，若 roll 几何有效、
-有利方向达到 25° 且正弦变化率至少为 0.10/s，控制器就记录 roll 正在上升。
-两轴均定位后，若该变化率首次降至零或负值，且有利方向达到 30°、侧向朝下投影至少为 0.2，
-才接受该实测峰。鼻尖接近竖直、roll 几何无效时不能触发反摆。
-
-IMU 安装方向、servo 编码器与实际左右弯曲的对应关系，以及收停和反摆响应延迟，需通过真机记录核对。
+IMU 安装方向、servo 编码器与实际左右弯曲的对应关系，以及反摆响应延迟，需通过真机记录核对。
 
 ## 离线检查
 

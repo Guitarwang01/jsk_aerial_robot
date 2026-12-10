@@ -64,14 +64,10 @@ class VerticalAuto():
         self.vertical_reverse_seconds = rospy.get_param('~auto_reverse_seconds', 0.5)
         self.vertical_gait_timeout = rospy.get_param('~auto_gait_timeout', 20.0)
         self.vertical_reverse_timeout = rospy.get_param('~auto_reverse_timeout', 2.5)
+        self.vertical_roll_threshold_deg = rospy.get_param('~auto_roll_threshold_deg', 60.0)
         self.vertical_state_time = 0.0
         self.vertical_initial_reverse = False
         self.vertical_reverse_previous = [None, None]
-        self.vertical_gait_start = 0.0
-        self.vertical_nose_armed = False
-        self.vertical_nose_returned = False
-        self.vertical_peak_armed = False
-        self.vertical_peak_time = None
         self.vertical_trigger_axis = 0
         self.vertical_trigger_mode = ''
         self.vertical_trigger_time = None
@@ -85,12 +81,7 @@ class VerticalAuto():
         self.imu_time = None
         self.imu_sample_time = None
         self.imu_valid = False
-        self.imu_geometry_valid = False
-        self.imu_nose_angle = 90.0
-        self.imu_roll_projection = 0.0
-        self.imu_sin_roll = 0.0
-        self.imu_sin_rate = 0.0
-        self.imu_previous_sin = 0.0
+        self.imu_roll_deg = 0.0
 
         positive_parameters = [self.vertical_motor_speed, self.vertical_hold_seconds,
                                self.vertical_prepare_seconds, self.vertical_up_prepare_seconds,
@@ -106,6 +97,8 @@ class VerticalAuto():
             raise ValueError('auto_motor_direction must be -1 or 1')
         if self.vertical_reverse_timeout <= self.vertical_reverse_seconds:
             raise ValueError('auto_reverse_timeout must exceed auto_reverse_seconds')
+        if not 0.0 <= self.vertical_roll_threshold_deg < 180.0:
+            raise ValueError('auto_roll_threshold_deg must be in [0, 180) degrees')
 
         self.servo_cmd_pub = rospy.Publisher('/servo/target_states', ServoControlCmd, queue_size=1)
         self.motor_cmd_pub = rospy.Publisher('/servo/extended_cmds', ServoExtendedCmds, queue_size=1)
@@ -146,43 +139,14 @@ class VerticalAuto():
 
             self.imu_angle_raw = math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
             self.imu_angle = self.normalize_angle(self.imu_angle_raw - self.tar_angle_ref)
-            nose_z = 2.0 * (x * z - w * y)
             side_z = 2.0 * (y * z + w * x)
             back_z = 1.0 - 2.0 * (x * x + y * y)
-            nose_angle = math.degrees(math.acos(max(-1.0, min(-nose_z, 1.0))))
-            horizontal = math.hypot(side_z, back_z)
-            geometry_valid = horizontal >= 0.20
-            sin_roll = side_z / horizontal if geometry_valid else 0.0
-            dt = sample_time - self.imu_sample_time if self.imu_sample_time is not None else None
-
-            if dt is None or dt > self.feedback_timeout or not self.imu_valid:
-                self.imu_sin_roll = sin_roll
-                self.imu_sin_rate = 0.0
-                self.vertical_nose_armed = False
-                self.vertical_peak_armed = False
-                self.vertical_peak_time = None
-            else:
-                sin_rate = ((sin_roll - self.imu_previous_sin) / dt
-                            if geometry_valid and self.imu_geometry_valid else 0.0)
-                self.imu_sin_roll += (1.0 - math.exp(-dt / 0.04)) * (sin_roll - self.imu_sin_roll)
-                self.imu_sin_rate += (1.0 - math.exp(-dt / 0.08)) * (sin_rate - self.imu_sin_rate)
-
-            self.imu_roll_projection = side_z
-            self.imu_nose_angle = nose_angle
-            self.imu_previous_sin = sin_roll
-            self.imu_geometry_valid = geometry_valid
+            # Euler roll is undefined when both projections vanish.
+            self.imu_roll_deg = (math.degrees(math.atan2(side_z, back_z))
+                                 if math.hypot(side_z, back_z) > 1e-12 else 0.0)
             self.imu_time = now
             self.imu_sample_time = sample_time
             self.imu_valid = True
-            if self.vertical_state in ('reverse', 'gait'):
-                if nose_angle < 90.0:
-                    self.vertical_nose_armed = True
-                elif self.vertical_nose_armed and self.vertical_reverse_previous[1] is None:
-                    # The motor has reached the new side and started swimming.
-                    self.vertical_nose_returned = True
-            if (self.vertical_state in ('park', 'wait_peak') or
-                    (self.vertical_state in ('reverse', 'gait') and self.vertical_nose_returned)):
-                self.update_vertical_peak(now)
 
     def _motorStateCallback(self, msg):
         with self.control_lock:
@@ -427,7 +391,7 @@ class VerticalAuto():
     def set_vertical_state(self, state, now):
         self.vertical_state = state
         self.vertical_state_time = now
-        self.motor_pos_control = (state in ('align', 'park', 'wait_peak') or
+        self.motor_pos_control = (state == 'align' or
                                   (state == 'prepare' and (self.auto_pattern == 'vertical_up_auto'
                                                            or not self.vertical_prepare_fast_start)))
         rospy.loginfo('vertical auto: %s, side %s, reversals %s/%s',
@@ -441,34 +405,14 @@ class VerticalAuto():
         self.motor_pos_control = False
         self.stop_auto()
 
-    def update_vertical_peak(self, now):
-        # Use the favorable roll direction for the side we are holding.
-        height = -self.vertical_side * self.imu_sin_roll
-        rate = -self.vertical_side * self.imu_sin_rate
-        if not self.imu_geometry_valid or height < 0.0:
-            self.vertical_peak_armed = False
-            self.vertical_peak_time = None
-        elif height >= math.sin(math.radians(25.0)) and rate >= 0.10:
-            self.vertical_peak_armed = True
-            self.vertical_peak_time = None
-        elif self.vertical_peak_armed and rate <= 0.0:
-            if (self.vertical_state == 'wait_peak' and height >= math.sin(math.radians(30.0))
-                    and -self.vertical_side * self.imu_roll_projection >= 0.20):
-                self.vertical_peak_time = now
-            self.vertical_peak_armed = False
-
     def start_vertical_reverse(self, now):
         self.vertical_side *= -1
         self.vertical_reverse_previous = [self.servo_equ_angles, self.motor_equ_angles]
-        self.vertical_nose_armed = self.imu_nose_angle < 90.0
-        self.vertical_nose_returned = False
-        self.vertical_peak_armed = False
-        self.vertical_peak_time = None
         self.set_vertical_state('reverse', now)
         self.control_vertical_reverse(now)
 
     def move_reverse_axis(self, axis, position, target, speed):
-        # Both endpoints are half a turn apart. Go via logical 0 in both directions.
+        # Keep the sweep direction even if the swimming motor has left the old target.
         # None latches arrival even after the swimming motor moves past the target.
         previous = self.vertical_reverse_previous[axis]
         if previous is None:
@@ -490,10 +434,7 @@ class VerticalAuto():
         if servo_arrived:
             self.pos_control(0, target, 1.0)
         if motor_arrived:
-            if self.vertical_nose_returned:
-                self.pos_control(1, target, 1.0)
-            else:
-                self.servo_cmd[1] = self.vertical_side * self.vertical_motor_direction * self.vertical_motor_speed
+            self.servo_cmd[1] = self.vertical_side * self.vertical_motor_direction * self.vertical_motor_speed
 
         elapsed = now - self.vertical_state_time
         if (servo_arrived and motor_arrived and abs(self.servo_equ_angles - target) <= 50.0
@@ -505,8 +446,7 @@ class VerticalAuto():
                 if self.vertical_reversals >= self.vertical_reverse_limit:
                     self.finish_vertical_auto('requested reversals completed')
                     return
-            self.vertical_gait_start = now
-            self.set_vertical_state('park' if self.vertical_nose_returned else 'gait', now)
+            self.set_vertical_state('gait', now)
         elif elapsed > self.vertical_reverse_timeout:
             self.finish_vertical_auto('actuator reversal timeout')
 
@@ -539,30 +479,18 @@ class VerticalAuto():
 
         if self.vertical_state == 'reverse':
             self.control_vertical_reverse(now)
-            return
-
-        if now - self.vertical_gait_start > self.vertical_gait_timeout:
-            self.finish_vertical_auto('nose return or roll peak timeout')
-            return
-        self.pos_control(0, target, 1.0)
-        if self.vertical_state == 'gait':
-            if not self.vertical_nose_returned:
-                self.servo_cmd[1] = self.vertical_side * self.vertical_motor_direction * self.vertical_motor_speed
+            if self.vertical_state != 'gait':
                 return
-            self.set_vertical_state('park', now)
 
-        self.pos_control(1, target, 1.0)
-        if abs(self.motor_equ_angles - target) > 50.0 or abs(self.servo_equ_angles - target) > 50.0:
-            if self.vertical_state == 'wait_peak':
-                self.set_vertical_state('park', now)
+        if now - self.vertical_state_time > self.vertical_gait_timeout:
+            self.finish_vertical_auto('roll threshold timeout')
             return
-        if self.vertical_state == 'park':
-            # Confirm parking with feedback received after commanding position hold.
-            if self.motor_state_time > self.vertical_state_time:
-                self.vertical_peak_time = None
-                self.set_vertical_state('wait_peak', now)
-        elif self.vertical_peak_time is not None and now - self.vertical_peak_time <= 0.08:
+        # Only a roll toward the next side should trigger that sweep.
+        if -self.vertical_side * self.imu_roll_deg > self.vertical_roll_threshold_deg:
             self.start_vertical_reverse(now)
+        else:
+            self.pos_control(0, target, 1.0)
+            self.servo_cmd[1] = self.vertical_side * self.vertical_motor_direction * self.vertical_motor_speed
 
     def vertical_up_control(self):
         now = time.monotonic()

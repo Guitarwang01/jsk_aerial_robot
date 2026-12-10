@@ -4,6 +4,7 @@
   <arg name="role" default="onboard" doc="choose between [onboard, joystick, all]"/>
   <arg name="joy_dev" default="/dev/input/js0"/>
   <arg name="auto_reversals" default="6"/>
+  <arg name="auto_roll_threshold_deg" default="60.0" doc="Dive roll threshold in degrees toward the next side"/>
   <arg name="auto_motor_speed" default="12.566370614359172"/>
   <arg name="auto_motor_direction" default="1"/>
   <arg name="motor_angle_ref" default="720.0"/>
@@ -14,6 +15,7 @@
       <param name="max_val" value="250.0"/>
       <param name="auto_hold_seconds" value="3.0"/>
       <param name="auto_reversals" value="$(arg auto_reversals)" type="int"/>
+      <param name="auto_roll_threshold_deg" value="$(arg auto_roll_threshold_deg)" type="double"/>
       <param name="auto_motor_speed" value="$(arg auto_motor_speed)" type="double"/>
       <param name="auto_motor_direction" value="$(arg auto_motor_direction)" type="int"/>
       <param name="motor_angle_ref" value="$(arg motor_angle_ref)" type="double"/>
