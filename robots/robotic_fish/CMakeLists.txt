@@ -18,10 +18,12 @@ catkin_install_python(PROGRAMS
         scripts/servo_keyboard_cmd.py
         scripts/teleop.py
         scripts/vertical_auto.py
+        scripts/1-dof-fins.py
         DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )
 
 install(FILES launch/vertical_auto.launch
+        launch/1-dof-fins.launch
         DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION}/launch
 )
 
