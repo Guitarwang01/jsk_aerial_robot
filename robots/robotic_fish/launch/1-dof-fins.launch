@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <launch>
   <!-- Run the Spinal bridge separately, as for vertical_auto.launch. -->
-  <arg name="role" default="onboard" doc="choose between [onboard, joystick, all]"/>
+  <arg name="role" default="all" doc="choose between [onboard, joystick, all]"/>
   <arg name="joy_dev" default="/dev/input/js0"/>
   <arg name="joy_dead_zone" default="0.1"/>
   <arg name="servo_range" default="1024" doc="Manual travel and maximum oscillation amplitude (ticks)"/>
@@ -24,10 +24,9 @@
   </group>
 
   <group if="$(eval arg('role') in ['joystick', 'all'])">
-    <node pkg="joy" type="joy_node" name="one_dof_fins_joy" output="screen">
+    <node pkg="joy" type="joy_node" name="joy_node" output="screen">
       <param name="dev" value="$(arg joy_dev)"/>
-      <param name="coalesce_interval" value="0.01"/>
-      <param name="autorepeat_rate" value="50.0"/>
+      <param name="coalesce_interval" value="0.025"/>
     </node>
   </group>
 </launch>
